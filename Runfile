@@ -1,0 +1,675 @@
+package app.main
+
+import (
+	path "path/filepath"
+	"testing"
+)
+type VideoInfo struct {
+	Titulo      string `json:"title"`
+	Duracion    int    `json:"duration"`
+	Formatos    int    `json:"formats"`
+	testing.Thumbnail   string `json:"thumbnail"`;
+ "bufio"
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// ====== ESTRUCTURAS DE DATOS ======
+type VideoInfo struct {
+	Titulo      string `json:"title"`
+	Duracion    int    `json:"duration"`
+	Formatos    int    `json:"formats"`
+	Thumbnail   string `json:"thumbnail"`
+	Descripcion string `json:"description"`
+	Uploader    string `json:"uploader"`
+}
+
+type YtDlpInfo struct {
+	Title       string                   `json:"title"`
+	Duration    int                      `json:"duration"`
+	Thumbnail   string                   `json:"thumbnail"`
+	Description string                   `json:"description"`
+	Uploader    string                   `json:"uploader"`
+	Formats     []map[string]interface{} `json:"formats"`
+}
+
+// ====== SANITIZACIÓN Y VALIDACIÓN DE URL ======
+func sanitizarURL(urlStr string) (string, error) {
+	urlStr = strings.TrimSpace(urlStr)
+
+	if !strings.HasPrefix(urlStr, "http://") && !strings.HasPrefix(urlStr, "https://") {
+		urlStr = "https://" + urlStr
+	}
+
+	parsedURL, err := url.Parse(urlStr)
+	if err != nil {
+		return "", fmt.Errorf("URL inválida: %v", err)
+	}
+
+	if parsedURL.Scheme != "http" && parsedURL.Scheme != "https" {
+		return "", fmt.Errorf("solo se permiten URLs HTTP o HTTPS")
+	}
+
+	if parsedURL.Host == "" {
+		return "", fmt.Errorf("URL sin dominio válido")
+	}
+
+	return parsedURL.String(), nil
+}
+
+func obtenerURLValida(reader *bufio.Reader) string {
+	for {
+		fmt.Print("Introduce la URL (o presiona Enter para usar la predeterminada): ")
+		urlStr, _ := reader.ReadString('
+')
+		urlStr = strings.TrimSpace(urlStr)
+
+		if urlStr == "" {
+			return "https://cdli.earth/tools/search/api"
+		}
+
+		urlLimpia, err := sanitizarURL(urlStr)
+		if err != nil {
+			fmt.Printf("✗ Error de validación: %v
+", err)
+			continue
+		}
+
+		client := &http.Client{Timeout: 5 * time.Second}
+		resp, err := client.Head(urlLimpia)
+		if err != nil {
+			fmt.Printf("✗ Error de conexión: %v
+", err)
+			fmt.Print("  ¿Deseas intentar de todos modos? (s/n): ")
+			respuesta, _ := reader.ReadString('
+')
+			if strings.ToLower(strings.TrimSpace(respuesta)) == "s" {
+				return urlLimpia
+			}
+			continue
+		}
+		resp.Body.Close()
+
+		fmt.Printf("✓ URL válida: %s
+", urlLimpia)
+		return urlLimpia
+	}
+}
+
+// ====== INTEGRACIÓN CON YT-DLP ======
+func verificarYtDlp() bool {
+	cmd := exec.Command("yt-dlp", "--version")
+	err := cmd.Run()
+	if err != nil {
+		fmt.Println("⚠ yt-dlp no está instalado. Instálalo desde: https://github.com/yt-dlp/yt-dlp")
+		return false
+	}
+	return true
+}
+
+func obtenerInfoVideoYtDlp(urlVideo string) (*VideoInfo, error) {
+	cmd := exec.Command("yt-dlp", "-J", "--no-warnings", urlVideo)
+	output, err := cmd.Output()
+	if err != nil {
+		return nil, fmt.Errorf("error al obtener info: %v", err)
+	}
+
+	var info YtDlpInfo
+	if err := json.Unmarshal(output, &info); err != nil {
+		return nil, fmt.Errorf("error al parsear JSON: %v", err)
+	}
+
+	descripcion := info.Description
+	if len(descripcion) > 200 {
+		descripcion = descripcion[:200] + "..."
+	}
+
+	return &VideoInfo{
+		Titulo:      info.Title,
+		Duracion:    info.Duration,
+		Formatos:    len(info.Formats),
+		Thumbnail:   info.Thumbnail,
+		Descripcion: descripcion,
+		Uploader:    info.Uploader,
+	}, nil
+}
+
+func descargarConYtDlp(urlVideo, carpeta, calidad string, soloAudio bool) bool {
+	os.MkdirAll(carpeta, 0755)
+
+	args := []string{
+		"-o", filepath.Join(carpeta, "%(title)s.%(ext)s"),
+		"--no-warnings",
+		"--progress",
+	}
+
+	if soloAudio {
+		args = append(args, "-x", "--audio-format", "mp3", "--audio-quality", "0")
+	} else {
+		formatStr := "bestvideo+bestaudio/best"
+		switch calidad {
+		case "720p":
+			formatStr = "bestvideo[height<=720]+bestaudio/best[height<=720]"
+		case "480p":
+			formatStr = "bestvideo[height<=480]+bestaudio/best[height<=480]"
+		}
+		args = append(args, "-f", formatStr)
+	}
+
+	args = append(args, urlVideo)
+
+	fmt.Println("
+🎬 Descargando con yt-dlp...")
+	cmd := exec.Command("yt-dlp", args...)
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+
+	if err := cmd.Run(); err != nil {
+		fmt.Printf("✗ Error en la descarga: %v
+", err)
+		return false
+	}
+
+	fmt.Printf("✓ Descarga completada en: %s/
+", carpeta)
+	return true
+}
+
+// ====== INTEGRACIÓN CON FFMPEG ======
+func verificarFFmpeg() bool {
+	cmd := exec.Command("ffmpeg", "-version")
+	err := cmd.Run()
+	if err != nil {
+		fmt.Println("⚠ FFmpeg no está instalado. Descárgalo de: https://ffmpeg.org/download.html")
+		return false
+	}
+	return true
+}
+
+func convertirConFFmpeg(archivoEntrada, formatoSalida, carpetaSalida string) (string, error) {
+	os.MkdirAll(carpetaSalida, 0755)
+
+	nombreBase := strings.TrimSuffix(filepath.Base(archivoEntrada), filepath.Ext(archivoEntrada))
+	archivoSalida := filepath.Join(carpetaSalida, nombreBase+"."+formatoSalida)
+
+	fmt.Println("
+🎞️ Convirtiendo con FFmpeg...")
+	cmd := exec.Command("ffmpeg", "-i", archivoEntrada, "-y", archivoSalida)
+
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+
+	if err := cmd.Run(); err != nil {
+		return "", fmt.Errorf("error en conversión: %v
+%s", err, stderr.String())
+	}
+
+	fmt.Printf("✓ Convertido: %s
+", archivoSalida)
+	return archivoSalida, nil
+}
+
+func extraerAudioFFmpeg(archivoVideo, formato, carpetaSalida string) (string, error) {
+	os.MkdirAll(carpetaSalida, 0755)
+
+	nombreBase := strings.TrimSuffix(filepath.Base(archivoVideo), filepath.Ext(archivoVideo))
+	archivoSalida := filepath.Join(carpetaSalida, nombreBase+"."+formato)
+
+	codec := "copy"
+	if formato == "mp3" {
+		codec = "libmp3lame"
+	}
+
+	fmt.Println("
+🎵 Extrayendo audio con FFmpeg...")
+	cmd := exec.Command("ffmpeg", "-i", archivoVideo, "-vn", "-acodec", codec, "-y", archivoSalida)
+
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+
+	if err := cmd.Run(); err != nil {
+		return "", fmt.Errorf("error al extraer audio: %v
+%s", err, stderr.String())
+	}
+
+	fmt.Printf("✓ Audio extraído: %s
+", archivoSalida)
+	return archivoSalida, nil
+}
+
+func comprimirVideoFFmpeg(archivoEntrada, calidad, carpetaSalida string) (string, error) {
+	os.MkdirAll(carpetaSalida, 0755)
+
+	configs := map[string]string{
+		"low":    "28",
+		"medium": "23",
+		"high":   "18",
+	}
+
+	crf, ok := configs[calidad]
+	if !ok {
+		crf = "23"
+	}
+
+	nombreBase := strings.TrimSuffix(filepath.Base(archivoEntrada), filepath.Ext(archivoEntrada))
+	archivoSalida := filepath.Join(carpetaSalida, nombreBase+"_comprimido.mp4")
+
+	fmt.Printf("
+📦 Comprimiendo con FFmpeg (calidad: %s)...
+", calidad)
+	cmd := exec.Command("ffmpeg", "-i", archivoEntrada,
+		"-c:v", "libx264", "-crf", crf, "-preset", "medium",
+		"-c:a", "aac", "-b:a", "128k", "-y", archivoSalida)
+
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+
+	if err := cmd.Run(); err != nil {
+		return "", fmt.Errorf("error al comprimir: %v
+%s", err, stderr.String())
+	}
+
+	// Calcular tamaños
+	infoOriginal, _ := os.Stat(archivoEntrada)
+	infoComprimido, _ := os.Stat(archivoSalida)
+
+	tamOriginal := float64(infoOriginal.Size()) / (1024 * 1024)
+	tamComprimido := float64(infoComprimido.Size()) / (1024 * 1024)
+	reduccion := ((tamOriginal - tamComprimido) / tamOriginal) * 100
+
+	fmt.Printf("✓ Comprimido: %s
+", archivoSalida)
+	fmt.Printf("  Original: %.2f MB
+", tamOriginal)
+	fmt.Printf("  Comprimido: %.2f MB
+", tamComprimido)
+	fmt.Printf("  Reducción: %.1f%%
+", reduccion)
+
+	return archivoSalida, nil
+}
+
+// ====== SERVIDOR HTTP PARA DESCARGAS ======
+func crearServidorDescarga(carpeta string, puerto int) {
+	http.Handle("/", http.FileServer(http.Dir(carpeta)))
+
+	absPath, _ := filepath.Abs(carpeta)
+	fmt.Printf("
+🌐 Servidor iniciado en http://localhost:%d
+", puerto)
+	fmt.Printf("📁 Sirviendo archivos desde: %s
+", absPath)
+	fmt.Println("Presiona Ctrl+C para detener el servidor
+")
+
+	addr := fmt.Sprintf(":%d", puerto)
+	if err := http.ListenAndServe(addr, nil); err != nil {
+		fmt.Printf("Error al iniciar servidor: %v
+", err)
+	}
+}
+
+// ====== EXTRACCIÓN DE TEXTO ORIGINAL ======
+func extraerTexto(urlStr string, params map[string]string) (interface{}, error) {
+	client := &http.Client{Timeout: 10 * time.Second}
+
+	req, err := http.NewRequest("GET", urlStr, nil)
+	if err != nil {
+		return nil, err
+	}
+
+	q := req.URL.Query()
+	for k, v := range params {
+		q.Add(k, v)
+	}
+	req.URL.RawQuery = q.Encode()
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("error de conexión: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("código de estado: %d", resp.StatusCode)
+	}
+
+	contentType := resp.Header.Get("Content-Type")
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, err
+	}
+
+	if strings.Contains(contentType, "json") {
+		var data interface{}
+		if err := json.Unmarshal(body, &data); err != nil {
+			return nil, err
+		}
+		return data, nil
+	}
+
+	return string(body), nil
+}
+
+// ====== UTILIDADES ======
+func verificarHerramientas() {
+	fmt.Println("
+🔍 Verificando herramientas...")
+
+	herramientas := map[string]bool{
+		"yt-dlp": verificarYtDlp(),
+		"FFmpeg": verificarFFmpeg(),
+	}
+
+	fmt.Println("
+📋 Estado de herramientas:")
+	for nombre, instalado := range herramientas {
+		estado := "✗ No instalado"
+		if instalado {
+			estado = "✓ Instalado"
+		}
+		fmt.Printf("  %s: %s
+", nombre, estado)
+	}
+}
+
+func listarArchivos(carpetas []string) {
+	fmt.Println("
+📁 Archivos disponibles:")
+
+	total := 0
+	for _, carpeta := range carpetas {
+		files, err := os.ReadDir(carpeta)
+		if err != nil {
+			continue
+		}
+
+		if len(files) > 0 {
+			fmt.Printf("
+  📂 %s/ (%d archivos):
+", carpeta, len(files))
+			count := 0
+			for _, file := range files {
+				if count >= 5 {
+					break
+				}
+				if !file.IsDir() {
+					info, _ := file.Info()
+					tamMB := float64(info.Size()) / (1024 * 1024)
+					fmt.Printf("    - %s (%.2f MB)
+", file.Name(), tamMB)
+					count++
+				}
+			}
+			if len(files) > 5 {
+				fmt.Printf("    ... y %d más
+", len(files)-5)
+			}
+			total += len(files)
+		}
+	}
+
+	fmt.Printf("
+  Total: %d archivos
+", total)
+}
+
+// ====== MENÚ PRINCIPAL ======
+func menuPrincipal() string {
+	fmt.Println("
+" + strings.Repeat("=", 60))
+	fmt.Println("🎬 EXTRACTOR MULTIMEDIA AVANZADO 🎬")
+	fmt.Println(strings.Repeat("=", 60))
+	fmt.Println("
+📥 DESCARGA:")
+	fmt.Println("  1. Descargar con yt-dlp (recomendado)")
+	fmt.Println("  2. Descargar solo audio (yt-dlp)")
+	fmt.Println("
+🛠️ PROCESAMIENTO:")
+	fmt.Println("  3. Convertir formato (FFmpeg)")
+	fmt.Println("  4. Extraer audio de video (FFmpeg)")
+	fmt.Println("  5. Comprimir video (FFmpeg)")
+	fmt.Println("
+🌐 SERVIDOR:")
+	fmt.Println("  6. Iniciar servidor de descargas")
+	fmt.Println("  7. Listar archivos disponibles")
+	fmt.Println("
+📊 INFORMACIÓN:")
+	fmt.Println("  8. Obtener info de video (yt-dlp)")
+	fmt.Println("  9. Verificar herramientas instaladas")
+	fmt.Println("
+🔧 ORIGINAL:")
+	fmt.Println("  10. Extracción de texto/JSON (API original)")
+	fmt.Println("
+  0. Salir")
+	fmt.Println(strings.Repeat("=", 60))
+	fmt.Print("
+👉 Selecciona una opción: ")
+
+	reader := bufio.NewReader(os.Stdin)
+	opcion, _ := reader.ReadString('
+')
+	return strings.TrimSpace(opcion)
+}
+
+func leerLinea(reader *bufio.Reader, prompt string) string {
+	fmt.Print(prompt)
+	linea, _ := reader.ReadString('
+')
+	return strings.TrimSpace(linea)
+}
+
+// ====== MAIN ======
+func main() {
+	fmt.Println("
+🚀 BIENVENIDO AL EXTRACTOR MULTIMEDIA AVANZADO 🚀")
+
+	verificarHerramientas()
+
+	reader := bufio.NewReader(os.Stdin)
+	var urlGlobal string
+	servidorActivo := false
+
+	for {
+		opcion := menuPrincipal()
+
+		if opcion == "0" {
+			fmt.Println("
+👋 ¡Hasta luego!")
+			break
+		}
+
+		// Opciones que requieren URL
+		if opcion == "1" || opcion == "2" || opcion == "8" {
+			if urlGlobal == "" {
+				urlGlobal = leerLinea(reader, "
+🔗 Introduce la URL del video: ")
+			} else {
+				fmt.Printf("
+🔗 URL actual: %s
+", urlGlobal)
+				cambiar := leerLinea(reader, "¿Usar nueva URL? (s/n): ")
+				if strings.ToLower(cambiar) == "s" {
+					urlGlobal = leerLinea(reader, "Nueva URL: ")
+				}
+			}
+		}
+
+		switch opcion {
+		case "1":
+			if verificarYtDlp() {
+				calidad := leerLinea(reader, "Calidad (best/720p/480p) [best]: ")
+				if calidad == "" {
+					calidad = "best"
+				}
+				descargarConYtDlp(urlGlobal, "descargas_ytdlp", calidad, false)
+			}
+
+		case "2":
+			if verificarYtDlp() {
+				descargarConYtDlp(urlGlobal, "descargas_ytdlp", "best", true)
+			}
+
+		case "3":
+			archivo := leerLinea(reader, "
+📄 Ruta del archivo a convertir: ")
+			if _, err := os.Stat(archivo); err == nil {
+				formato := leerLinea(reader, "Formato de salida (mp4/avi/mkv/webm) [mp4]: ")
+				if formato == "" {
+					formato = "mp4"
+				}
+				convertirConFFmpeg(archivo, formato, "convertidos")
+			} else {
+				fmt.Println("✗ Archivo no encontrado")
+			}
+
+		case "4":
+			archivo := leerLinea(reader, "
+📄 Ruta del video: ")
+			if _, err := os.Stat(archivo); err == nil {
+				formato := leerLinea(reader, "Formato de audio (mp3/wav/aac) [mp3]: ")
+				if formato == "" {
+					formato = "mp3"
+				}
+				extraerAudioFFmpeg(archivo, formato, "audio_extraido")
+			} else {
+				fmt.Println("✗ Archivo no encontrado")
+			}
+
+		case "5":
+			archivo := leerLinea(reader, "
+📄 Ruta del video: ")
+			if _, err := os.Stat(archivo); err == nil {
+				calidad := leerLinea(reader, "Calidad (low/medium/high) [medium]: ")
+				if calidad == "" {
+					calidad = "medium"
+				}
+				comprimirVideoFFmpeg(archivo, calidad, "comprimidos")
+			} else {
+				fmt.Println("✗ Archivo no encontrado")
+			}
+
+		case "6":
+			if !servidorActivo {
+				carpeta := leerLinea(reader, "
+📁 Carpeta a servir [descargas_ytdlp]: ")
+				if carpeta == "" {
+					carpeta = "descargas_ytdlp"
+				}
+				puertoStr := leerLinea(reader, "Puerto [8000]: ")
+				puerto := 8000
+				if puertoStr != "" {
+					if p, err := strconv.Atoi(puertoStr); err == nil {
+						puerto = p
+					}
+				}
+				go crearServidorDescarga(carpeta, puerto)
+				servidorActivo = true
+				time.Sleep(500 * time.Millisecond)
+			} else {
+				fmt.Println("
+⚠ El servidor ya está activo")
+			}
+
+		case "7":
+			carpetas := []string{"descargas_ytdlp", "convertidos", "audio_extraido", "comprimidos"}
+			listarArchivos(carpetas)
+
+		case "8":
+			if verificarYtDlp() {
+				info, err := obtenerInfoVideoYtDlp(urlGlobal)
+				if err != nil {
+					fmt.Printf("✗ Error: %v
+", err)
+				} else {
+					fmt.Println("
+📊 Información del video:")
+					fmt.Printf("  Titulo: %s
+", info.Titulo)
+					fmt.Printf("  Duracion: %d segundos
+", info.Duracion)
+					fmt.Printf("  Formatos: %d
+", info.Formatos)
+					fmt.Printf("  Uploader: %s
+", info.Uploader)
+					fmt.Printf("  Descripcion: %s
+", info.Descripcion)
+				}
+			}
+
+		case "9":
+			verificarHerramientas()
+
+		case "10":
+			url := obtenerURLValida(reader)
+			params := map[string]string{
+				"language": "Akkadian",
+				"limit":    "100",
+				"format":   "json",
+			}
+
+			fmt.Print("
+¿Usar parámetros personalizados? (s/n): ")
+			resp, _ := reader.ReadString('
+')
+			if strings.ToLower(strings.TrimSpace(resp)) == "s" {
+				params["language"] = leerLinea(reader, "Idioma [Akkadian]: ")
+				if params["language"] == "" {
+					params["language"] = "Akkadian"
+				}
+				params["limit"] = leerLinea(reader, "Límite [100]: ")
+				if params["limit"] == "" {
+					params["limit"] = "100"
+				}
+			}
+
+			data, err := extraerTexto(url, params)
+			if err != nil {
+				fmt.Printf("✗ Error: %v
+", err)
+			} else {
+				if dataMap, ok := data.(map[string]interface{}); ok {
+					if result, ok := dataMap["result"].([]interface{}); ok {
+						fmt.Printf("
+✓ Se recuperaron %d entradas.
+", len(result))
+
+						if len(result) > 0 {
+							if firstResult, ok := result[0].(map[string]interface{}); ok {
+								if trans, ok := firstResult["transliteration"].(string); ok {
+									fmt.Printf("
+Transliteración:
+%s
+", trans)
+								}
+							}
+						}
+					} else {
+						fmt.Println("Formato de respuesta inesperado.")
+					}
+				}
+			}
+
+		default:
+			fmt.Println("
+✗ Opción no válida")
+		}
+
+		fmt.Print("
+⏎ Presiona Enter para continuar...")
+		reader.ReadString('
+')
+	}
+}
